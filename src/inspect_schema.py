@@ -1,30 +1,25 @@
+"""Inspect NERIS OpenAPI schemas and endpoint paths from the command line.
+
+Examples:
+    python src/inspect_schema.py IncidentPayload
+    python src/inspect_schema.py DispatchPayload --refs
+    python src/inspect_schema.py --search incident
+    python src/inspect_schema.py --paths incident
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-import os
-from pathlib import Path
-import requests
-from dotenv import load_dotenv
+import sys
 
-USER_AGENT = "ClintonCRRTest/1.0"
-OPENAPI_URL = "https://api-test.neris.fsri.org/openapi.json"
-
-
-def get_access_token(base_url: str, client_id: str, client_secret: str) -> str:
-    token_url = f"{base_url.rstrip('/')}/token"
-    resp = requests.post(
-        token_url,
-        auth=(client_id, client_secret),
-        headers={
-            "User-Agent": USER_AGENT,
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-        data={"grant_type": "client_credentials"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()["access_token"]
+try:
+    from neris_client import fetch_openapi_spec
+except ImportError:
+    from src.neris_client import fetch_openapi_spec
 
 
-def find_refs(obj, found=None):
+def find_refs(obj, found: set[str] | None = None) -> set[str]:
     if found is None:
         found = set()
     if isinstance(obj, dict):
@@ -38,39 +33,65 @@ def find_refs(obj, found=None):
     return found
 
 
-def main():
-    # 1. Fetch CreateUnitPayload and any referenced schemas
-    spec_resp = requests.get(OPENAPI_URL, headers={"User-Agent": USER_AGENT}, timeout=30)
-    spec_resp.raise_for_status()
-    schemas = spec_resp.json().get("components", {}).get("schemas", {})
-
-    unit_schema = schemas.get("CreateUnitPayload", {})
-    print("=== CreateUnitPayload ===")
-    print(json.dumps(unit_schema, indent=2))
-
-    for ref_name in sorted(find_refs(unit_schema)):
-        print(f"\n=== Referenced Schema: {ref_name} ===")
-        print(json.dumps(schemas.get(ref_name, {}), indent=2))
-
-    # 2. Fetch your test department's stations to get their assigned NERIS IDs
-    load_dotenv(dotenv_path=Path(__file__).parent / ".env")
-    client_id = os.getenv("NERIS_CLIENT_ID")
-    client_secret = os.getenv("NERIS_CLIENT_SECRET")
-    base_url = os.getenv("NERIS_BASE_URL", "https://api-test.neris.fsri.org/v1").rstrip("/")
-    entity_id = os.getenv("NERIS_ENTITY_ID")
-
-    token = get_access_token(base_url, client_id, client_secret)
-    entity_resp = requests.get(
-        f"{base_url}/entity/{entity_id}",
-        headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
-        timeout=30,
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Inspect NERIS OpenAPI schemas and paths.")
+    parser.add_argument("schemas", nargs="*", help="Exact schema name(s) to print.")
+    parser.add_argument(
+        "--refs",
+        action="store_true",
+        help="Also print directly referenced component schemas.",
     )
-    entity_resp.raise_for_status()
-    entity_data = entity_resp.json()
+    parser.add_argument(
+        "--search",
+        metavar="SUBSTR",
+        help="List schema names containing SUBSTR (case-insensitive).",
+    )
+    parser.add_argument(
+        "--paths",
+        metavar="SUBSTR",
+        nargs="?",
+        const="",
+        help="List OpenAPI paths (optionally filtered by SUBSTR).",
+    )
+    args = parser.parse_args()
 
-    print("\n=== EXISTING STATIONS IN TEST DEPARTMENT ===")
-    for st in entity_data.get("stations", []):
-        print(f"  - station_id: {st.get('station_id')} | neris_id: {st.get('neris_id')}")
+    if not args.schemas and args.search is None and args.paths is None:
+        parser.print_help()
+        sys.exit(0)
+
+    spec = fetch_openapi_spec()
+    schemas = spec.get("components", {}).get("schemas", {})
+
+    if args.paths is not None:
+        needle = args.paths.lower()
+        print("=== OPENAPI PATHS ===")
+        for path, methods in sorted(spec.get("paths", {}).items()):
+            if needle in path.lower():
+                print(f"  {path}: {list(methods.keys())}")
+
+    if args.search is not None:
+        needle = args.search.lower()
+        matches = [name for name in sorted(schemas) if needle in name.lower()]
+        print(f"=== MATCHING SCHEMAS ({len(matches)}) ===")
+        for name in matches:
+            print(f"  - {name}")
+
+    for schema_name in args.schemas:
+        schema = schemas.get(schema_name)
+        if schema is None:
+            print(f"ERROR: Schema '{schema_name}' not found.", file=sys.stderr)
+            suggestions = [n for n in sorted(schemas) if schema_name.lower() in n.lower()][:10]
+            if suggestions:
+                print(f"Did you mean: {', '.join(suggestions)}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"=== {schema_name} ===")
+        print(json.dumps(schema, indent=2))
+
+        if args.refs:
+            for ref_name in sorted(find_refs(schema)):
+                print(f"\n=== Referenced Schema: {ref_name} ===")
+                print(json.dumps(schemas.get(ref_name, {}), indent=2))
 
 
 if __name__ == "__main__":

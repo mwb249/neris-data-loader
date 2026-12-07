@@ -1,0 +1,35 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "station_name": "Sample Township Fire Department Station 1",
+        "address_line_1": "100 Civic Center Dr",
+        "address_line_2": null,
+        "city": "Sample Township",
+        "state": "MI",
+        "zip_code": "48000-0001"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-83.0250, 42.5000]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "station_name": "Sample Township Fire Department Station 2",
+        "address_line_1": "500 Oakwood Rd",
+        "address_line_2": null,
+        "city": "Sample Township",
+        "state": "MI",
+        "zip_code": "48000-0002"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-82.9750, 42.5000]
+      }
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Shared NERIS API client, configuration, and GeoJSON helpers."""
+"""Shared NERIS API client, configuration loaders, safety guards, and GeoJSON helpers."""
 
 from __future__ import annotations
 
@@ -7,15 +7,23 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-USER_AGENT = "ClintonCRRTest/1.0"
-OPENAPI_URL = "https://api-test.neris.fsri.org/openapi.json"
+CONFIG_DIR = BASE_DIR / "config"
+DEFAULT_DEPT_CONFIG = CONFIG_DIR / "department.json"
 DEFAULT_BASE_URL = "https://api-test.neris.fsri.org/v1"
+DEFAULT_USER_AGENT = "NerisTestDataLoader/1.0"
+
+
+def get_user_agent() -> str:
+    """Return the custom User-Agent header configured in .env (or a safe default)."""
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
+    return (os.getenv("NERIS_USER_AGENT") or DEFAULT_USER_AGENT).strip()
 
 
 def load_config() -> dict[str, str]:
@@ -26,6 +34,7 @@ def load_config() -> dict[str, str]:
     client_secret = os.getenv("NERIS_CLIENT_SECRET")
     base_url = os.getenv("NERIS_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     entity_id = os.getenv("NERIS_ENTITY_ID")
+    user_agent = (os.getenv("NERIS_USER_AGENT") or DEFAULT_USER_AGENT).strip()
 
     missing = [
         name
@@ -45,12 +54,39 @@ def load_config() -> dict[str, str]:
         "client_secret": client_secret,
         "base_url": base_url,
         "entity_id": entity_id,
+        "user_agent": user_agent,
     }
 
 
-def fetch_openapi_spec(timeout: int = 30) -> dict[str, Any]:
+def load_department_config(path: Path | None = None, *, required: bool = True) -> dict[str, Any]:
+    """Load department setup & locale settings from config/department.json."""
+    cfg_path = path or DEFAULT_DEPT_CONFIG
+    if not cfg_path.exists():
+        if not required:
+            return {}
+        example_path = CONFIG_DIR / "department.example.json"
+        print(
+            f"ERROR: Department config not found: {cfg_path}\n"
+            f"Copy {example_path} to {cfg_path} and customize it for your test department.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def openapi_url_for_base(base_url: str | None = None) -> str:
+    """Derive the OpenAPI spec URL from NERIS_BASE_URL."""
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
+    base = (base_url or os.getenv("NERIS_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+    parsed = urlparse(base)
+    return f"{parsed.scheme}://{parsed.netloc}/openapi.json"
+
+
+def fetch_openapi_spec(timeout: int = 30, base_url: str | None = None) -> dict[str, Any]:
     """Fetch the NERIS OpenAPI JSON specification (no auth required)."""
-    resp = requests.get(OPENAPI_URL, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    url = openapi_url_for_base(base_url)
+    resp = requests.get(url, headers={"User-Agent": get_user_agent()}, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
 
@@ -64,7 +100,7 @@ class NerisClient:
         client_id: str,
         client_secret: str,
         entity_id: str,
-        user_agent: str = USER_AGENT,
+        user_agent: str = DEFAULT_USER_AGENT,
         timeout: int = 30,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -83,7 +119,25 @@ class NerisClient:
             client_id=cfg["client_id"],
             client_secret=cfg["client_secret"],
             entity_id=cfg["entity_id"],
+            user_agent=cfg["user_agent"],
         )
+
+    def is_test_environment(self) -> bool:
+        """Return True if base_url targets the NERIS test API or a local mock server."""
+        host = (urlparse(self.base_url).hostname or "").lower()
+        return host in ("api-test.neris.fsri.org", "localhost", "127.0.0.1") or "test" in host
+
+    def assert_test_environment(self, *, allow_non_test: bool = False) -> None:
+        """Guard against accidentally writing synthetic test data to production NERIS."""
+        if allow_non_test or self.is_test_environment():
+            return
+        print(
+            f"SAFETY BLOCK: Refusing write operation against non-test NERIS URL '{self.base_url}'.\n"
+            "Set NERIS_BASE_URL=https://api-test.neris.fsri.org/v1 in .env, or pass "
+            "--allow-non-test if you explicitly intend to target this endpoint.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     @property
     def token(self) -> str:
@@ -168,7 +222,7 @@ class NerisClient:
             "POST", f"/entity/{eid}/station/{station_neris_id}/unit", json_payload=payload
         )
 
-    # --- Incident helpers (for upcoming synthetic incident workflow) ---
+    # --- Incident helpers ---
 
     def validate_incident(
         self, payload: dict[str, Any], entity_id: str | None = None

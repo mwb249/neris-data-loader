@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Sample Township Fire Department"
+      },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [
+            [
+              [-83.0500, 42.4700],
+              [-82.9500, 42.4700],
+              [-82.9500, 42.5300],
+              [-83.0500, 42.5300],
+              [-83.0500, 42.4700]
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

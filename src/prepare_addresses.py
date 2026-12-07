@@ -1,16 +1,18 @@
-"""Spatially join Clinton Township address points to First Due districts and stations.
+"""Spatially join address points to First Due districts and stations.
 
 Reads:
+  - config/department.json (locale defaults & station internal_id mapping)
   - data/address_points.geojson
   - data/first_due.geojson
   - data/stations.geojson
 
 Writes:
-  - data/clinton_addresses_joined.json
+  - data/addresses_joined.json
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -18,39 +20,53 @@ from collections import Counter
 from pathlib import Path
 
 try:
-    from neris_client import DATA_DIR, compute_bbox, load_geojson
+    from neris_client import (
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        compute_bbox,
+        load_department_config,
+        load_geojson,
+    )
 except ImportError:
-    from src.neris_client import DATA_DIR, compute_bbox, load_geojson
+    from src.neris_client import (
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        compute_bbox,
+        load_department_config,
+        load_geojson,
+    )
 
 ADDRESS_FILE = DATA_DIR / "address_points.geojson"
 FIRST_DUE_FILE = DATA_DIR / "first_due.geojson"
 STATIONS_FILE = DATA_DIR / "stations.geojson"
-OUTPUT_FILE = DATA_DIR / "clinton_addresses_joined.json"
-
-STATION_INTERNAL_IDS = {
-    "MWB Fire Department Station 1": "ST1",
-    "MWB Fire Department Station 2": "ST2",
-    "MWB Fire Department Station 3": "ST3",
-    "MWB Fire Department Station 4": "ST4",
-    "MWB Fire Department Station 5": "ST5",
-}
+OUTPUT_FILE = DATA_DIR / "addresses_joined.json"
 
 # USPS street type abbreviations -> NERIS TypeLocSnPrePostValue
 STREET_TYPE_MAP = {
+    "ALY": "ALLEY",
     "AVE": "AVENUE",
     "BLVD": "BOULEVARD",
     "CIR": "CIRCLE",
     "CT": "COURT",
     "CV": "COVE",
     "DR": "DRIVE",
+    "EXPY": "EXPRESSWAY",
+    "FWY": "FREEWAY",
     "HWY": "HIGHWAY",
     "LN": "LANE",
+    "LOOP": "LOOP",
+    "PASS": "PASS",
+    "PATH": "PATH",
     "PKWY": "PARKWAY",
     "PL": "PLACE",
+    "PLZ": "PLAZA",
     "PT": "POINT",
     "RD": "ROAD",
     "RDG": "RIDGE",
+    "RUN": "RUN",
+    "SQ": "SQUARE",
     "ST": "STREET",
+    "TER": "TERRACE",
     "TRL": "TRAIL",
     "WAY": "WAY",
 }
@@ -68,6 +84,10 @@ DIRECTION_MAP = {
     "SB": "South",
     "EB": "East",
     "WB": "West",
+    "NORTH": "North",
+    "SOUTH": "South",
+    "EAST": "East",
+    "WEST": "West",
 }
 
 
@@ -112,10 +132,10 @@ def title_clean(val: str | None) -> str | None:
 
 
 def classify_location_use(tax_type: str, common_name: str, notes: str) -> tuple[str, str]:
-    """Return (NERIS TypeLocationUseValue, coarse category: residential|commercial|assembly|healthcare|industrial)."""
+    """Return (NERIS TypeLocationUseValue, coarse category)."""
     blob = f"{common_name} {notes}".upper()
 
-    if any(k in blob for k in ("HOSPITAL", "HENRY FORD", "MCLAREN", "URGENT CARE", "MEDICAL CENTER")):
+    if any(k in blob for k in ("HOSPITAL", "URGENT CARE", "MEDICAL CENTER")):
         return "HEALTH_CARE||HOSPITAL_24_HOUR_MEDICAL_FACILITIES", "healthcare"
     if any(k in blob for k in ("NURSING", "ASSISTED LIVING", "SENIOR", "CONVALESCENT", "REHAB", "MEMORY CARE", "ELDERLY", "RETIREMENT")):
         return "HEALTH_CARE||NURSING_HOME_ASSISTED_LIVING_RESIDENCE_ONSITE", "healthcare"
@@ -155,7 +175,6 @@ def classify_location_use(tax_type: str, common_name: str, notes: str) -> tuple[
             return "COMMERCIAL||OFFICE_OTHER_TECHNICAL_SERVICES", "commercial"
         return "COMMERCIAL||RETAIL_WHOLESALE_TRADE", "commercial"
 
-    # PT_TAX_TYPE == "B" (single-family residential unless business notes present)
     if notes and not any(k in blob for k in ("MAIN ADDRESS", "VILLAS", "ESTATES", "CONDO")):
         return "COMMERCIAL||RETAIL_WHOLESALE_TRADE", "commercial"
     return "RESIDENTIAL||DETACHED_SINGLE_FAMILY_DWELLING", "residential"
@@ -174,16 +193,46 @@ def parse_house_number(raw: str | None) -> tuple[int | None, str | None]:
     return num, s
 
 
-def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
-    addr_data = load_geojson(ADDRESS_FILE)
+def build_station_id_map(dept_cfg: dict, fd_features: list[dict]) -> dict[str, str]:
+    """Map GeoJSON station/region names -> canonical internal_id (e.g., ST1, ST2)."""
+    mapping: dict[str, str] = {}
+    for st in dept_cfg.get("stations", []):
+        if st.get("station_id") and st.get("internal_id"):
+            mapping[st["station_id"]] = st["internal_id"]
+    for idx, feat in enumerate(fd_features, start=1):
+        props = feat.get("properties") or {}
+        name = (props.get("name") or props.get("station_name") or "").strip()
+        if name and name not in mapping:
+            mapping[name] = (props.get("internal_id") or f"ST{idx}").strip()
+    return mapping
+
+
+def build_joined_addresses(
+    output_path: Path = OUTPUT_FILE,
+    config_path: Path = DEFAULT_DEPT_CONFIG,
+    address_path: Path = ADDRESS_FILE,
+) -> list[dict]:
+    dept_cfg = load_department_config(config_path, required=False)
+    locale = dept_cfg.get("locale") or {}
+    default_muni = locale.get("municipality")
+    default_county = locale.get("county")
+    default_state = locale.get("state") or "MI"
+    default_zip = locale.get("default_postal_code") or "00000"
+    default_country = locale.get("country") or "US"
+
+    addr_data = load_geojson(address_path)
     fd_data = load_geojson(FIRST_DUE_FILE)
     st_data = load_geojson(STATIONS_FILE)
 
+    fd_features = fd_data.get("features", [])
+    station_id_map = build_station_id_map(dept_cfg, fd_features)
+
     # Index First Due polygons
     fd_indexed = []
-    for feat in fd_data.get("features", []):
-        name = (feat.get("properties") or {}).get("name", "")
-        st_code = STATION_INTERNAL_IDS.get(name)
+    for feat in fd_features:
+        props = feat.get("properties") or {}
+        name = (props.get("name") or props.get("station_name") or "").strip()
+        st_code = station_id_map.get(name)
         if not st_code:
             continue
         geom = feat["geometry"]
@@ -194,8 +243,9 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
     # Index station coordinates
     station_coords: dict[str, tuple[float, float]] = {}
     for feat in st_data.get("features", []):
-        sname = (feat.get("properties") or {}).get("station_name", "")
-        st_code = STATION_INTERNAL_IDS.get(sname)
+        props = feat.get("properties") or {}
+        sname = (props.get("station_name") or props.get("name") or "").strip()
+        st_code = station_id_map.get(sname) or props.get("internal_id")
         if st_code and feat.get("geometry"):
             lon, lat = feat["geometry"]["coordinates"][:2]
             station_coords[st_code] = (lon, lat)
@@ -228,14 +278,16 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
             skipped_outside += 1
             continue
 
-        street_name = title_clean(props.get("STREET_NAME"))
-        num_int, complete_num = parse_house_number(props.get("HOUSE_NUMBER"))
+        street_name = title_clean(props.get("STREET_NAME") or props.get("street"))
+        num_int, complete_num = parse_house_number(props.get("HOUSE_NUMBER") or props.get("number"))
         if not street_name or not complete_num:
             skipped_incomplete += 1
             continue
 
         raw_st_type = (props.get("STREET_TYPE") or "").strip().upper()
-        street_postfix = STREET_TYPE_MAP.get(raw_st_type)
+        street_postfix = STREET_TYPE_MAP.get(raw_st_type) or (
+            raw_st_type if raw_st_type in STREET_TYPE_MAP.values() else None
+        )
 
         raw_pre_dir = (props.get("PREFIX_DIRECTION") or "").strip().upper()
         pre_dir = DIRECTION_MAP.get(raw_pre_dir)
@@ -244,12 +296,13 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
         suf_dir = DIRECTION_MAP.get(raw_suf_dir)
 
         unit_val = (props.get("UNIT_REF") or props.get("UNIT") or "").strip() or None
-        zip5 = (props.get("ZIPCODE") or "").strip()[:5] or "48038"
+        zip5 = (props.get("ZIPCODE") or "").strip()[:5] or default_zip
+        state_val = (props.get("STATE") or "").strip().upper() or default_state
+        muni_val = default_muni or title_clean(props.get("COMMUNITY"))
         tax_type = (props.get("PT_TAX_TYPE") or "").strip().upper()
         common_name = (props.get("COMMON_NAME") or "").strip()
         use_type, coarse_cat = classify_location_use(tax_type, common_name, notes)
 
-        # Precompute sorted distances to all 5 stations (miles)
         dists = sorted(
             (
                 (st_code, round(haversine_miles(lon, lat, slon, slat), 2))
@@ -261,12 +314,14 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
         loc: dict = {
             "complete_number": complete_num,
             "street": street_name,
-            "incorporated_municipality": "Clinton Township",
-            "county": "Macomb",
-            "state": "MI",
+            "state": state_val,
             "postal_code": zip5,
-            "country": "US",
+            "country": default_country,
         }
+        if muni_val:
+            loc["incorporated_municipality"] = muni_val
+        if default_county:
+            loc["county"] = default_county
         if num_int is not None:
             loc["number"] = num_int
         if pre_dir:
@@ -280,7 +335,7 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
 
         records.append(
             {
-                "oid": props.get("OBJECTID"),
+                "oid": props.get("OBJECTID") or feat.get("id"),
                 "station": matched_st,
                 "lon": round(lon, 6),
                 "lat": round(lat, 6),
@@ -290,7 +345,7 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
                 "tax_type": tax_type,
                 "common_name": common_name or None,
                 "notes": notes or None,
-                "station_order": dists,  # [(st_code, miles), ...] with first-due first
+                "station_order": dists,
             }
         )
 
@@ -299,13 +354,46 @@ def build_joined_addresses(output_path: Path = OUTPUT_FILE) -> list[dict]:
         json.dump(records, f)
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
-    print(f"Saved {len(records):,} joined Clinton Township addresses to {output_path} ({size_mb:.1f} MB)")
-    print(f"  Skipped: outside_first_due={skipped_outside:,}, unbuilt={skipped_unbuilt:,}, incomplete={skipped_incomplete:,}")
+    print(f"Saved {len(records):,} joined addresses to {output_path} ({size_mb:.1f} MB)")
+    print(
+        f"  Skipped: outside_first_due={skipped_outside:,}, "
+        f"unbuilt={skipped_unbuilt:,}, incomplete={skipped_incomplete:,}"
+    )
     print(f"  By station:  {dict(sorted(Counter(r['station'] for r in records).items()))}")
     print(f"  By category: {dict(Counter(r['category'] for r in records).most_common())}")
     print(f"  Top uses:    {Counter(r['use_type'] for r in records).most_common(8)}")
     return records
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Spatially join address_points.geojson to first_due.geojson and stations.geojson."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_DEPT_CONFIG,
+        help=f"Path to department config JSON (default: {DEFAULT_DEPT_CONFIG}).",
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=ADDRESS_FILE,
+        help=f"Input address points GeoJSON (default: {ADDRESS_FILE}).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT_FILE,
+        help=f"Output joined JSON path (default: {OUTPUT_FILE}).",
+    )
+    args = parser.parse_args()
+    build_joined_addresses(
+        output_path=args.output,
+        config_path=args.config,
+        address_path=args.input,
+    )
+
+
 if __name__ == "__main__":
-    build_joined_addresses()
+    main()

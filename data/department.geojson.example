@@ -1,0 +1,27 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Sample Township Fire Department",
+        "address_line_1": "100 Civic Center Dr",
+        "address_line_2": null,
+        "city": "Sample Township",
+        "state": "MI",
+        "zip_code": "48000-0001",
+        "mail_address_line_1": "100 Civic Center Dr",
+        "mail_address_line_2": null,
+        "mail_city": "Sample Township",
+        "mail_state": "MI",
+        "mail_zip_code": "48000-0001",
+        "entity_type": "LOCAL",
+        "department_type": "CAREER"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-83.0000, 42.5000]
+      }
+    }
+  ]
+}

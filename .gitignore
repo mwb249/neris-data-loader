@@ -225,4 +225,5 @@ __marimo__/
 # Additional files and directories
 data/*
 !data/*.example
-GEMINI.md
+config/*
+!config/*.example.json

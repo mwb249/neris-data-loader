@@ -1,0 +1,47 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Sample Township Fire Department Station 1",
+        "internal_id": "ST1"
+      },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [
+            [
+              [-83.0500, 42.4700],
+              [-83.0000, 42.4700],
+              [-83.0000, 42.5300],
+              [-83.0500, 42.5300],
+              [-83.0500, 42.4700]
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Sample Township Fire Department Station 2",
+        "internal_id": "ST2"
+      },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [
+            [
+              [-83.0000, 42.4700],
+              [-82.9500, 42.4700],
+              [-82.9500, 42.5300],
+              [-83.0000, 42.5300],
+              [-83.0000, 42.4700]
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

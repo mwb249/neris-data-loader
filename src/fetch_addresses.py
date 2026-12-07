@@ -1,27 +1,39 @@
-"""Download Clinton Township address points from the ArcGIS Online FeatureServer.
+"""Download municipal address points from an ArcGIS Online FeatureServer layer.
 
 Saves a WGS 84 GeoJSON FeatureCollection to data/address_points.geojson.
+Provide the FeatureServer layer URL via --url, ARCGIS_ADDRESS_URL in .env, or
+`arcgis_address_url` in config/department.json.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
 
 import requests
+from dotenv import load_dotenv
 
 try:
-    from neris_client import DATA_DIR, USER_AGENT
+    from neris_client import (
+        BASE_DIR,
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        get_user_agent,
+        load_department_config,
+    )
 except ImportError:
-    from src.neris_client import DATA_DIR, USER_AGENT
+    from src.neris_client import (
+        BASE_DIR,
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        get_user_agent,
+        load_department_config,
+    )
 
-LAYER_URL = (
-    "https://services6.arcgis.com/LWWSNCucr3D0hVDA/arcgis/rest/services/Parcels/FeatureServer/3"
-)
-QUERY_URL = f"{LAYER_URL}/query"
 OUTPUT_FILE = DATA_DIR / "address_points.geojson"
 DEFAULT_BATCH_SIZE = 16000
 TIMEOUT_SECONDS = 60
@@ -36,9 +48,42 @@ def fetch_json(session: requests.Session, url: str, params: dict) -> dict:
     return data
 
 
+def resolve_layer_url(cli_url: str | None, config_path: Path) -> str:
+    if cli_url:
+        return cli_url.rstrip("/")
+
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
+    env_url = (os.getenv("ARCGIS_ADDRESS_URL") or "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+
+    dept_cfg = load_department_config(config_path, required=False)
+    cfg_url = (dept_cfg.get("arcgis_address_url") or "").strip()
+    if cfg_url:
+        return cfg_url.rstrip("/")
+
+    print(
+        "ERROR: No ArcGIS FeatureServer layer URL provided.\n"
+        "Pass --url <FeatureServer/N>, set ARCGIS_ADDRESS_URL in .env, "
+        "or set `arcgis_address_url` in config/department.json.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Download Clinton Township address points to data/address_points.geojson."
+        description="Download address points from an ArcGIS FeatureServer to data/address_points.geojson."
+    )
+    parser.add_argument(
+        "--url",
+        help="ArcGIS FeatureServer layer URL (e.g., https://.../FeatureServer/0; omit trailing /query).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_DEPT_CONFIG,
+        help=f"Department config JSON fallback for arcgis_address_url (default: {DEFAULT_DEPT_CONFIG}).",
     )
     parser.add_argument(
         "--where",
@@ -49,7 +94,7 @@ def main() -> None:
         "--batch-size",
         type=int,
         default=DEFAULT_BATCH_SIZE,
-        help=f"Records per page (default: {DEFAULT_BATCH_SIZE}).",
+        help=f"Max records per page (default: {DEFAULT_BATCH_SIZE}; capped at layer maxRecordCount).",
     )
     parser.add_argument(
         "--output",
@@ -59,18 +104,23 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    layer_url = resolve_layer_url(args.url, args.config)
+    if layer_url.endswith("/query"):
+        layer_url = layer_url[: -len("/query")]
+    query_url = f"{layer_url}/query"
+
     session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
+    session.headers.update({"User-Agent": get_user_agent()})
 
     # 1. Check layer maxRecordCount and total matching record count
-    meta = fetch_json(session, LAYER_URL, {"f": "json"})
+    meta = fetch_json(session, layer_url, {"f": "json"})
     oid_field = meta.get("objectIdField", "OBJECTID")
     max_record_count = meta.get("maxRecordCount") or args.batch_size
     batch_size = min(args.batch_size, max_record_count)
 
     count_resp = fetch_json(
         session,
-        QUERY_URL,
+        query_url,
         {"where": args.where, "returnCountOnly": "true", "f": "json"},
     )
     total_expected = count_resp.get("count", 0)
@@ -97,7 +147,7 @@ def main() -> None:
             "resultRecordCount": batch_size,
             "f": "geojson",
         }
-        data = fetch_json(session, QUERY_URL, params)
+        data = fetch_json(session, query_url, params)
         features = data.get("features", [])
         if not features:
             break
@@ -138,13 +188,12 @@ def main() -> None:
 
     # 4. Print quick data quality summary
     missing_geom = sum(1 for feat in all_features if not feat.get("geometry"))
-    valid_counts = Counter((feat.get("properties") or {}).get("VALID") for feat in all_features)
     comm_counts = Counter(
         ((feat.get("properties") or {}).get("COMMUNITY") or "").strip() for feat in all_features
     )
     print(f"  Missing geometry: {missing_geom}")
-    print(f"  VALID breakdown:  {dict(valid_counts)}")
-    print(f"  Top communities:  {comm_counts.most_common(5)}")
+    if any(k for k in comm_counts):
+        print(f"  Top communities:  {comm_counts.most_common(5)}")
 
 
 if __name__ == "__main__":

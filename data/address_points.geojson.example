@@ -1,0 +1,77 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": 1,
+      "properties": {
+        "OBJECTID": 1,
+        "HOUSE_NUMBER": "1234",
+        "PREFIX_DIRECTION": "",
+        "STREET_NAME": "MAPLE",
+        "STREET_TYPE": "DR",
+        "SUFFIX_DIRECTION": "",
+        "UNIT": "",
+        "UNIT_REF": "",
+        "COMMUNITY": "SAMPLE TOWNSHIP",
+        "ZIPCODE": "48000",
+        "STATE": "MI",
+        "PT_TAX_TYPE": "B",
+        "COMMON_NAME": "",
+        "NOTES": ""
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-83.0300, 42.4950]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 2,
+      "properties": {
+        "OBJECTID": 2,
+        "HOUSE_NUMBER": "2500",
+        "PREFIX_DIRECTION": "N",
+        "STREET_NAME": "MAIN",
+        "STREET_TYPE": "ST",
+        "SUFFIX_DIRECTION": "",
+        "UNIT": "",
+        "UNIT_REF": "204",
+        "COMMUNITY": "SAMPLE TOWNSHIP",
+        "ZIPCODE": "48000",
+        "STATE": "MI",
+        "PT_TAX_TYPE": "A",
+        "COMMON_NAME": "OAKRIDGE APARTMENTS",
+        "NOTES": ""
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-82.9800, 42.5050]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 3,
+      "properties": {
+        "OBJECTID": 3,
+        "HOUSE_NUMBER": "410",
+        "PREFIX_DIRECTION": "",
+        "STREET_NAME": "COMMERCE",
+        "STREET_TYPE": "AVE",
+        "SUFFIX_DIRECTION": "",
+        "UNIT": "",
+        "UNIT_REF": "",
+        "COMMUNITY": "SAMPLE TOWNSHIP",
+        "ZIPCODE": "48000",
+        "STATE": "MI",
+        "PT_TAX_TYPE": "M",
+        "COMMON_NAME": "",
+        "NOTES": "MAIN STREET CAFE"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-82.9700, 42.4900]
+      }
+    }
+  ]
+}

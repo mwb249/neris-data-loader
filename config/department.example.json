@@ -1,0 +1,85 @@
+{
+  "department_name": "Sample Township Fire Department",
+  "incident_prefix": "STFD",
+  "time_zone": "America/New_York",
+  "locale": {
+    "municipality": "Sample Township",
+    "county": "Sample County",
+    "state": "MI",
+    "default_postal_code": "48000",
+    "country": "US"
+  },
+  "arcgis_address_url": "https://services.arcgis.com/ORG_ID/arcgis/rest/services/AddressPoints/FeatureServer/0",
+  "dispatch_overrides": {
+    "protocol_fire": "APCO",
+    "protocol_med": "PROQA"
+  },
+  "fire_services": [
+    "CAUSE_ORIGIN",
+    "HAZMAT_OPS",
+    "STRUCTURAL_FIREFIGHTING",
+    "VEHICLE_RESCUE",
+    "WILDLAND_FIREFIGHTING"
+  ],
+  "hospitals": [
+    { "name": "Sample Regional Medical Center", "weight": 0.65 },
+    { "name": "County General Hospital", "weight": 0.35 }
+  ],
+  "water_rescue_stations": ["ST1"],
+  "stations": [
+    {
+      "station_id": "Sample Township Fire Department Station 1",
+      "internal_id": "ST1",
+      "staffing": 5,
+      "units": [
+        {
+          "cad_designation_1": "E1",
+          "cad_designation_2": "Engine 1",
+          "type": "ENGINE_STRUCT",
+          "staffing": 3,
+          "dedicated_staffing": true,
+          "in_service": true
+        },
+        {
+          "cad_designation_1": "R1",
+          "cad_designation_2": "Rescue 1",
+          "type": "ALS_AMB",
+          "staffing": 2,
+          "dedicated_staffing": true,
+          "in_service": true
+        }
+      ]
+    },
+    {
+      "station_id": "Sample Township Fire Department Station 2",
+      "internal_id": "ST2",
+      "staffing": 6,
+      "units": [
+        {
+          "cad_designation_1": "Q2",
+          "cad_designation_2": "Quint 2",
+          "type": "LADDER_QUINT",
+          "staffing": 3,
+          "dedicated_staffing": true,
+          "in_service": true
+        },
+        {
+          "cad_designation_1": "R2",
+          "cad_designation_2": "Rescue 2",
+          "type": "ALS_AMB",
+          "staffing": 2,
+          "dedicated_staffing": true,
+          "in_service": true
+        },
+        {
+          "cad_designation_1": "BC1",
+          "cad_designation_2": "Battalion 1",
+          "type": "CHIEF_STAFF_COMMAND",
+          "staffing": 1,
+          "dedicated_staffing": true,
+          "in_service": true
+        }
+      ]
+    }
+  ]
+}

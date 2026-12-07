@@ -1,7 +1,8 @@
-"""Idempotent full sync for the Clinton Township / MWB Fire Department test entity.
+"""Idempotent full sync for a NERIS test department.
 
-Reconciles department metadata, JURISDICTION + FIRST_DUE region_sets, all 5 stations,
-and all 14 apparatus units against the NERIS test API.
+Reads department/station/unit configuration from config/department.json and GeoJSON
+geometries from data/, then reconciles department metadata, JURISDICTION + FIRST_DUE
+region_sets, stations, and apparatus units against the NERIS API.
 """
 
 from __future__ import annotations
@@ -9,11 +10,14 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from pathlib import Path
 
 try:
     from neris_client import (
         DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
         NerisClient,
+        load_department_config,
         load_geojson,
         normalize_zip,
         to_2d_multipolygon,
@@ -22,7 +26,9 @@ try:
 except ImportError:
     from src.neris_client import (
         DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
         NerisClient,
+        load_department_config,
         load_geojson,
         normalize_zip,
         to_2d_multipolygon,
@@ -34,163 +40,7 @@ JURIS_FILE = DATA_DIR / "jurisdiction.geojson"
 STATIONS_FILE = DATA_DIR / "stations.geojson"
 FIRST_DUE_FILE = DATA_DIR / "first_due.geojson"
 
-DEPT_NAME = "MWB Fire Department"
 FIRST_DUE_NAME_KEYS = ("name", "Name", "station_name", "station_id", "FIRST_DUE", "FacilityID")
-
-TARGET_DISPATCH_OVERRIDES = {
-    "protocol_fire": "APCO",
-    "protocol_med": "PROQA",
-}
-
-REQUIRED_FIRE_SERVICES = {
-    "ANIMAL_TECHRESCUE",
-    "CAUSE_ORIGIN",
-    "COLLAPSE_RESCUE",
-    "CONFINED_SPACE",
-    "HAZMAT_OPS",
-    "HIGHRISE_FIREFIGHTING",
-    "MACHINERY_RESCUE",
-    "ROPE_RESCUE",
-    "STRUCTURAL_FIREFIGHTING",
-    "TRENCH_RESCUE",
-    "VEHICLE_RESCUE",
-    "WATERCRAFT_RESCUE",
-    "WILDERNESS_SAR",
-    "WILDLAND_FIREFIGHTING",
-}
-
-STATION_CONFIG = {
-    "MWB Fire Department Station 1": {"internal_id": "ST1", "staffing": 5},
-    "MWB Fire Department Station 2": {"internal_id": "ST2", "staffing": 5},
-    "MWB Fire Department Station 3": {"internal_id": "ST3", "staffing": 5},
-    "MWB Fire Department Station 4": {"internal_id": "ST4", "staffing": 6},
-    "MWB Fire Department Station 5": {"internal_id": "ST5", "staffing": 5},
-}
-
-UNITS_BY_STATION = {
-    "MWB Fire Department Station 1": [
-        {
-            "cad_designation_1": "E1",
-            "cad_designation_2": "Engine 1",
-            "type": "ENGINE_STRUCT",
-            "staffing": 3,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "R1",
-            "cad_designation_2": "Rescue 1",
-            "type": "ALS_AMB",
-            "staffing": 2,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "E11",
-            "cad_designation_2": "Reserve Engine 11",
-            "type": "ENGINE_STRUCT",
-            "staffing": 0,
-            "dedicated_staffing": False,
-            "in_service": True,
-        },
-    ],
-    "MWB Fire Department Station 2": [
-        {
-            "cad_designation_1": "E2",
-            "cad_designation_2": "Engine 2",
-            "type": "ENGINE_STRUCT",
-            "staffing": 3,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "R2",
-            "cad_designation_2": "Rescue 2",
-            "type": "ALS_AMB",
-            "staffing": 2,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-    ],
-    "MWB Fire Department Station 3": [
-        {
-            "cad_designation_1": "E3",
-            "cad_designation_2": "Engine 3",
-            "type": "ENGINE_STRUCT",
-            "staffing": 3,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "R3",
-            "cad_designation_2": "Rescue 3",
-            "type": "ALS_AMB",
-            "staffing": 2,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "BOAT3",
-            "cad_designation_2": "Boat 3",
-            "type": "RESCUE_WATER",
-            "staffing": 0,
-            "dedicated_staffing": False,
-            "in_service": True,
-        },
-    ],
-    "MWB Fire Department Station 4": [
-        {
-            "cad_designation_1": "Q4",
-            "cad_designation_2": "Quint 4",
-            "type": "LADDER_QUINT",
-            "staffing": 3,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "R4",
-            "cad_designation_2": "Rescue 4",
-            "type": "ALS_AMB",
-            "staffing": 2,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "BC1",
-            "cad_designation_2": "Battalion 1",
-            "type": "CHIEF_STAFF_COMMAND",
-            "staffing": 1,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "HM1",
-            "cad_designation_2": "HazMat 1",
-            "type": "HAZMAT",
-            "staffing": 0,
-            "dedicated_staffing": False,
-            "in_service": True,
-        },
-    ],
-    "MWB Fire Department Station 5": [
-        {
-            "cad_designation_1": "E5",
-            "cad_designation_2": "Engine 5",
-            "type": "ENGINE_STRUCT",
-            "staffing": 3,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-        {
-            "cad_designation_1": "R5",
-            "cad_designation_2": "Rescue 5",
-            "type": "ALS_AMB",
-            "staffing": 2,
-            "dedicated_staffing": True,
-            "in_service": True,
-        },
-    ],
-}
 
 
 def resolve_feature_name(props: dict, name_keys: tuple[str, ...], fallback: str) -> str:
@@ -201,7 +51,7 @@ def resolve_feature_name(props: dict, name_keys: tuple[str, ...], fallback: str)
     return fallback
 
 
-def build_region_sets() -> list[dict]:
+def build_region_sets(dept_name: str, station_cfg_by_name: dict[str, dict]) -> list[dict]:
     juris_data = load_geojson(JURIS_FILE)
     first_due_data = load_geojson(FIRST_DUE_FILE)
 
@@ -209,7 +59,7 @@ def build_region_sets() -> list[dict]:
         {
             "crs": 4326,
             "geometry": to_2d_multipolygon(feat["geometry"]),
-            "name": DEPT_NAME,
+            "name": dept_name,
         }
         for feat in juris_data.get("features", [])
     ]
@@ -217,20 +67,21 @@ def build_region_sets() -> list[dict]:
     first_due_regions = []
     for idx, feat in enumerate(first_due_data.get("features", []), start=1):
         props = feat.get("properties") or {}
-        name = resolve_feature_name(props, FIRST_DUE_NAME_KEYS, f"{DEPT_NAME} Station {idx}")
+        name = resolve_feature_name(props, FIRST_DUE_NAME_KEYS, f"{dept_name} Station {idx}")
         region = {
             "crs": 4326,
             "geometry": to_2d_multipolygon(feat["geometry"]),
             "name": name,
         }
-        cfg = STATION_CONFIG.get(name)
-        if cfg:
-            region["internal_id"] = cfg["internal_id"]
+        cfg = station_cfg_by_name.get(name)
+        internal_id = (cfg or {}).get("internal_id") or props.get("internal_id")
+        if internal_id:
+            region["internal_id"] = str(internal_id).strip()
         first_due_regions.append(region)
 
     return [
         {
-            "name": f"{DEPT_NAME} Jurisdiction",
+            "name": f"{dept_name} Jurisdiction",
             "primary": True,
             "coverage": True,
             "juris": True,
@@ -238,7 +89,7 @@ def build_region_sets() -> list[dict]:
             "regions": juris_regions,
         },
         {
-            "name": f"{DEPT_NAME} First Due",
+            "name": f"{dept_name} First Due",
             "primary": False,
             "coverage": False,
             "juris": False,
@@ -248,17 +99,24 @@ def build_region_sets() -> list[dict]:
     ]
 
 
-def build_department_patch(live_entity: dict) -> dict:
+def build_department_patch(
+    live_entity: dict,
+    dept_cfg: dict,
+    station_cfg_by_name: dict[str, dict],
+) -> dict:
     dept_feat = load_geojson(DEPT_FILE)["features"][0]
     dept_props = dept_feat.get("properties") or {}
+    dept_name = dept_cfg.get("department_name") or dept_props.get("name") or live_entity.get("name") or "Test Fire Department"
 
     dispatch = dict(live_entity.get("dispatch") or {})
-    dispatch.update(TARGET_DISPATCH_OVERRIDES)
+    dispatch.update(dept_cfg.get("dispatch_overrides") or {})
 
-    fire_services = sorted(set(live_entity.get("fire_services") or []) | REQUIRED_FIRE_SERVICES)
+    fire_services = sorted(
+        set(live_entity.get("fire_services") or []) | set(dept_cfg.get("fire_services") or [])
+    )
 
     patch = {
-        "name": DEPT_NAME,
+        "name": dept_name,
         "address_line_1": live_entity.get("address_line_1") or dept_props.get("address_line_1"),
         "city": live_entity.get("city") or dept_props.get("city"),
         "state": live_entity.get("state") or dept_props.get("state"),
@@ -272,23 +130,23 @@ def build_department_patch(live_entity: dict) -> dict:
             "crs": 4326,
             "geometry": to_2d_point(dept_feat["geometry"]),
         },
-        "dispatch": dispatch,
-        "fire_services": fire_services,
-        "region_sets": build_region_sets(),
+        "dispatch": dispatch or None,
+        "fire_services": fire_services or None,
+        "region_sets": build_region_sets(dept_name, station_cfg_by_name),
     }
     return {k: v for k, v in patch.items() if v is not None}
 
 
-def build_station_specs() -> list[dict]:
+def build_station_specs(dept_name: str, station_cfg_by_name: dict[str, dict]) -> list[dict]:
     stations_data = load_geojson(STATIONS_FILE)
     specs = []
     for idx, feat in enumerate(stations_data.get("features", []), start=1):
         props = feat.get("properties") or {}
-        station_id = props.get("station_name") or f"{DEPT_NAME} Station {idx}"
-        cfg = STATION_CONFIG.get(station_id, {})
+        station_id = props.get("station_name") or props.get("name") or f"{dept_name} Station {idx}"
+        cfg = station_cfg_by_name.get(station_id, {})
         payload = {
             "station_id": station_id,
-            "internal_id": cfg.get("internal_id"),
+            "internal_id": cfg.get("internal_id") or props.get("internal_id"),
             "staffing": cfg.get("staffing"),
             "address_line_1": props.get("address_line_1"),
             "address_line_2": props.get("address_line_2"),
@@ -306,27 +164,47 @@ def build_station_specs() -> list[dict]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Idempotently sync NERIS test department setup.")
+    parser = argparse.ArgumentParser(description="Idempotently sync a NERIS test department setup.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_DEPT_CONFIG,
+        help=f"Path to department config JSON (default: {DEFAULT_DEPT_CONFIG}).",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Show what would be created/patched without sending write requests.",
     )
+    parser.add_argument(
+        "--allow-non-test",
+        action="store_true",
+        help="Bypass the safety guard blocking writes to non-test NERIS endpoints.",
+    )
     args = parser.parse_args()
 
+    dept_cfg = load_department_config(args.config)
+    station_cfg_by_name = {
+        st["station_id"]: st for st in dept_cfg.get("stations", []) if st.get("station_id")
+    }
+    dept_name = dept_cfg.get("department_name", "Test Fire Department")
+
     client = NerisClient.from_env()
+    if not args.dry_run:
+        client.assert_test_environment(allow_non_test=args.allow_non_test)
+
     live_entity = client.get_entity()
 
     # 1. Department + region_sets
-    dept_patch = build_department_patch(live_entity)
+    dept_patch = build_department_patch(live_entity, dept_cfg, station_cfg_by_name)
     region_summary = ", ".join(
         f"{rs['type']}({len(rs['regions'])})" for rs in dept_patch["region_sets"]
     )
     if args.dry_run:
         print(
             f"[DRY-RUN] Would PATCH entity {client.entity_id}: "
-            f"protocol_med={dept_patch['dispatch'].get('protocol_med')}, "
-            f"fire_services={len(dept_patch['fire_services'])}, regions=[{region_summary}]"
+            f"protocol_med={(dept_patch.get('dispatch') or {}).get('protocol_med')}, "
+            f"fire_services={len(dept_patch.get('fire_services') or [])}, regions=[{region_summary}]"
         )
     else:
         print(f"Syncing department {client.entity_id} (metadata + {region_summary})...")
@@ -338,7 +216,7 @@ def main() -> None:
 
     # 2. Stations (create missing, patch existing)
     existing_stations = {st.get("station_id"): st for st in live_entity.get("stations", [])}
-    station_specs = build_station_specs()
+    station_specs = build_station_specs(dept_name, station_cfg_by_name)
 
     print(f"\nSyncing {len(station_specs)} station(s)...")
     for spec in station_specs:
@@ -383,7 +261,7 @@ def main() -> None:
                 existing_stations[st_name] = created
                 print(f"  [CREATED] {st_name} -> {created.get('neris_id')}")
 
-    # Refresh entity if stations were created so we have accurate neris_ids & unit lists
+    # Refresh entity if not dry-run so we have accurate neris_ids & unit lists
     if not args.dry_run:
         time.sleep(1)
         live_entity = client.get_entity()
@@ -393,7 +271,8 @@ def main() -> None:
     print("\nSyncing apparatus units...")
     created_units = 0
     skipped_units = 0
-    for st_name, unit_list in UNITS_BY_STATION.items():
+    for st_name, st_cfg in station_cfg_by_name.items():
+        unit_list = st_cfg.get("units") or []
         station = existing_stations.get(st_name)
         if not station:
             if args.dry_run:

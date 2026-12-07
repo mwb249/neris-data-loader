@@ -1,15 +1,18 @@
-"""Generate, validate, and optionally submit synthetic NERIS incidents for Clinton Township.
+"""Generate, validate, and optionally submit synthetic NERIS incidents.
 
-Default behavior is VALIDATE-ONLY (generates JSONL, runs local Pydantic schema validation on
-all generated incidents, and validates a stratified sample against POST /incident/{id}/validate).
-Pass --submit to actually POST incidents to NERIS (resumable via checkpoint log).
+Dynamically discovers your department's NERIS ID, dispatch center ID, time zone,
+stations, and live apparatus units from GET /v1/entity/{NERIS_ENTITY_ID}, combined
+with locale settings (hospitals, incident prefix) from config/department.json.
+
+Default behavior is VALIDATE-ONLY (generates JSONL, runs local invariant checks on
+all incidents, and validates a stratified sample against POST /incident/{id}/validate).
+Pass --submit to POST incidents to the NERIS test API (resumable via checkpoint log).
 
 Examples:
     python src/generate_incidents.py                              # Generate 15,000 & validate (default)
-    python src/generate_incidents.py --validate-sample 200        # Validate 200 stratified incidents via API
-    python src/generate_incidents.py --validate-all --workers 8   # Validate all 15,000 via API
-    python src/generate_incidents.py --reuse --submit --limit 25  # Submit first 25 incidents as a smoke test
-    python src/generate_incidents.py --reuse --submit --workers 6 # Submit all 15,000 (resumable)
+    python src/generate_incidents.py --count 500 --validate-all   # Generate & live-validate 500
+    python src/generate_incidents.py --reuse --submit --limit 10  # Smoke-test submitting 10 incidents
+    python src/generate_incidents.py --reuse --submit --workers 6 # Submit all (resumable)
 """
 
 from __future__ import annotations
@@ -28,48 +31,30 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 try:
-    from neris_client import DATA_DIR, NerisClient
+    from neris_client import (
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        NerisClient,
+        load_department_config,
+    )
     from prepare_addresses import OUTPUT_FILE as JOINED_ADDR_FILE
     from prepare_addresses import build_joined_addresses
 except ImportError:
-    from src.neris_client import DATA_DIR, NerisClient
+    from src.neris_client import (
+        DATA_DIR,
+        DEFAULT_DEPT_CONFIG,
+        NerisClient,
+        load_department_config,
+    )
     from src.prepare_addresses import OUTPUT_FILE as JOINED_ADDR_FILE
     from src.prepare_addresses import build_joined_addresses
 
-TZ = ZoneInfo("America/Detroit")
 DEFAULT_OUTPUT = DATA_DIR / "synthetic_incidents.jsonl"
 DEFAULT_CHECKPOINT = DATA_DIR / "submitted_incidents.log"
 
-DEPARTMENT_NERIS_ID = "FD27015824"
-DISPATCH_CENTER_ID = "2244"
-
-# Exact live NERIS apparatus roster keyed by station internal_id
-UNITS = {
-    "E1": {"neris_id": "FD27015824S000U000", "station": "ST1", "role": "engine", "staffing": 3},
-    "R1": {"neris_id": "FD27015824S000U001", "station": "ST1", "role": "rescue", "staffing": 2},
-    "E11": {"neris_id": "FD27015824S000U002", "station": "ST1", "role": "reserve_engine", "staffing": 3},
-    "E2": {"neris_id": "FD27015824S002U000", "station": "ST2", "role": "engine", "staffing": 3},
-    "R2": {"neris_id": "FD27015824S002U001", "station": "ST2", "role": "rescue", "staffing": 2},
-    "E3": {"neris_id": "FD27015824S001U000", "station": "ST3", "role": "engine", "staffing": 3},
-    "R3": {"neris_id": "FD27015824S001U001", "station": "ST3", "role": "rescue", "staffing": 2},
-    "BOAT3": {"neris_id": "FD27015824S001U002", "station": "ST3", "role": "water", "staffing": 2},
-    "Q4": {"neris_id": "FD27015824S003U000", "station": "ST4", "role": "quint", "staffing": 3},
-    "R4": {"neris_id": "FD27015824S003U001", "station": "ST4", "role": "rescue", "staffing": 2},
-    "BC1": {"neris_id": "FD27015824S003U002", "station": "ST4", "role": "command", "staffing": 1},
-    "HM1": {"neris_id": "FD27015824S003U003", "station": "ST4", "role": "hazmat", "staffing": 3},
-    "E5": {"neris_id": "FD27015824S004U000", "station": "ST5", "role": "engine", "staffing": 3},
-    "R5": {"neris_id": "FD27015824S004U001", "station": "ST5", "role": "rescue", "staffing": 2},
-}
-
-PRIMARY_ENGINE = {"ST1": "E1", "ST2": "E2", "ST3": "E3", "ST4": "Q4", "ST5": "E5"}
-PRIMARY_RESCUE = {"ST1": "R1", "ST2": "R2", "ST3": "R3", "ST4": "R4", "ST5": "R5"}
-
-# Local Macomb County receiving hospitals (weighted by proximity to Clinton Township)
-HOSPITALS = [
-    ("Henry Ford Macomb Hospital", 0.48),
-    ("McLaren Macomb", 0.30),
-    ("Corewell Health Beaumont Troy Hospital", 0.12),
-    ("Ascension Macomb-Oakland Hospital", 0.10),
+DEFAULT_HOSPITALS = [
+    ("Regional Medical Center", 0.65),
+    ("County General Hospital", 0.35),
 ]
 
 # Exact target proportions (sum = 1.00)
@@ -323,6 +308,135 @@ RESCUE_SUBTYPES = [
 ]
 
 
+class DepartmentRoster:
+    """Live department apparatus roster & locale context resolved from NERIS + department config."""
+
+    def __init__(self, entity: dict, dept_cfg: dict) -> None:
+        self.department_neris_id: str = entity["neris_id"]
+        dispatch_cfg = entity.get("dispatch") or {}
+        self.dispatch_center_id: str | None = dispatch_cfg.get("center_id")
+
+        tz_name = dept_cfg.get("time_zone") or entity.get("time_zone") or "America/New_York"
+        self.tz = ZoneInfo(tz_name)
+        self.incident_prefix: str = (dept_cfg.get("incident_prefix") or "INC").strip()
+
+        raw_hosps = dept_cfg.get("hospitals") or []
+        if raw_hosps:
+            self.hospitals = [(h["name"], float(h.get("weight", 1.0))) for h in raw_hosps]
+        else:
+            self.hospitals = list(DEFAULT_HOSPITALS)
+
+        self.water_rescue_stations: set[str] = set(dept_cfg.get("water_rescue_stations") or [])
+
+        self.units: dict[str, dict] = {}
+        self.primary_engine: dict[str, str] = {}
+        self.primary_rescue: dict[str, str] = {}
+        self.ladder_units: list[str] = []
+        self.command_units: list[str] = []
+        self.hazmat_units: list[str] = []
+        self.water_units: list[str] = []
+        self.reserve_engines: list[str] = []
+
+        # Map station_id -> internal_id from config as fallback if station.internal_id is unset
+        cfg_st_ids = {
+            st["station_id"]: st["internal_id"]
+            for st in dept_cfg.get("stations", [])
+            if st.get("station_id") and st.get("internal_id")
+        }
+
+        for idx, st in enumerate(entity.get("stations") or [], start=1):
+            if not st.get("in_service", True):
+                continue
+            st_code = st.get("internal_id") or cfg_st_ids.get(st.get("station_id", "")) or f"ST{idx}"
+            for u in st.get("units") or []:
+                if not u.get("in_service", True):
+                    continue
+                cad = u.get("cad_designation_1")
+                neris_id = u.get("neris_id")
+                utype = u.get("type") or ""
+                if not cad or not neris_id:
+                    continue
+
+                raw_staff = u.get("staffing") or 0
+                dedicated = bool(u.get("dedicated_staffing"))
+                # Cross-staffed / reserve units deploy with realistic crew when dispatched
+                if raw_staff > 0:
+                    deploy_staff = raw_staff
+                elif utype in ("RESCUE_WATER", "BOAT", "BOAT_LARGE"):
+                    deploy_staff = 2
+                else:
+                    deploy_staff = 3
+
+                self.units[cad] = {
+                    "neris_id": neris_id,
+                    "station": st_code,
+                    "type": utype,
+                    "staffing": deploy_staff,
+                    "dedicated": dedicated,
+                }
+
+                if utype in ("ENGINE_STRUCT", "ENGINE_WUI"):
+                    if dedicated or raw_staff > 0:
+                        self.primary_engine.setdefault(st_code, cad)
+                    else:
+                        self.reserve_engines.append(cad)
+                elif utype in ("LADDER_QUINT", "LADDER_SMALL", "LADDER_TALL", "LADDER_TILLER", "PLATFORM", "PLATFORM_QUINT", "QUINT_TALL"):
+                    self.ladder_units.append(cad)
+                    if dedicated or raw_staff > 0:
+                        self.primary_engine.setdefault(st_code, cad)
+                elif utype in ("ALS_AMB", "BLS_AMB", "EMS_NOTRANS"):
+                    self.primary_rescue.setdefault(st_code, cad)
+                elif utype in ("CHIEF_STAFF_COMMAND", "EMS_SUPV"):
+                    self.command_units.append(cad)
+                elif utype == "HAZMAT":
+                    self.hazmat_units.append(cad)
+                elif utype in ("RESCUE_WATER", "BOAT", "BOAT_LARGE"):
+                    self.water_units.append(cad)
+
+        if not self.units:
+            print(
+                f"ERROR: No in-service units found on NERIS entity {self.department_neris_id}. "
+                "Run `python src/sync_department.py` first.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        # Fallback: ensure every station resolves to at least one engine/rescue if available
+        any_engine = next(iter(self.primary_engine.values()), next(iter(self.units)))
+        any_rescue = next(iter(self.primary_rescue.values()), any_engine)
+        self._fallback_engine = any_engine
+        self._fallback_rescue = any_rescue
+
+    def engine_for(self, st_order: list[tuple[str, float]], exclude: set[str] | None = None) -> str:
+        exclude = exclude or set()
+        for st_code, _ in st_order:
+            cand = self.primary_engine.get(st_code)
+            if cand and cand not in exclude:
+                return cand
+        for cand in self.primary_engine.values():
+            if cand not in exclude:
+                return cand
+        return self._fallback_engine
+
+    def rescue_for(self, st_order: list[tuple[str, float]], exclude: set[str] | None = None) -> str:
+        exclude = exclude or set()
+        for st_code, _ in st_order:
+            cand = self.primary_rescue.get(st_code)
+            if cand and cand not in exclude:
+                return cand
+        for cand in self.primary_rescue.values():
+            if cand not in exclude:
+                return cand
+        return self._fallback_rescue
+
+    def nearest_of(self, unit_codes: list[str], dist_map: dict[str, float], exclude: set[str] | None = None) -> str | None:
+        exclude = exclude or set()
+        cands = [u for u in unit_codes if u not in exclude]
+        if not cands:
+            return None
+        return min(cands, key=lambda u: dist_map.get(self.units[u]["station"], 99.0))
+
+
 def weighted_choice(rng: random.Random, items: list, weights: list[float]):
     return rng.choices(items, weights=weights, k=1)[0]
 
@@ -342,7 +456,6 @@ def build_daily_counts(rng: random.Random, start_d: date, end_d: date, total: in
     raw_weights: list[float] = []
     for d in days:
         base = DOW_MULTIPLIERS[d.weekday()] * MONTH_MULTIPLIERS[d.month]
-        # Gamma noise for natural day-to-day dispersion (~16% CV) + rare storm/surge days
         noise = rng.gammavariate(38.0, 1.0 / 38.0)
         if rng.random() < 0.04:
             noise *= rng.uniform(1.30, 1.60)
@@ -350,10 +463,9 @@ def build_daily_counts(rng: random.Random, start_d: date, end_d: date, total: in
 
     weight_sum = sum(raw_weights)
     scaled = [w / weight_sum * total for w in raw_weights]
-    counts = [max(1, int(math.floor(x))) for x in scaled]
+    counts = [int(math.floor(x)) for x in scaled]
     rem = total - sum(counts)
 
-    # Distribute remainder proportionally to fractional parts
     if rem > 0:
         order = sorted(range(len(days)), key=lambda i: scaled[i] - counts[i], reverse=True)
         for i in order[:rem]:
@@ -388,23 +500,18 @@ def pick_address(
     category: str,
     subtype: str,
 ) -> dict:
-    """Select a realistic Clinton Township address matched to the incident category/subtype."""
-    if subtype.startswith("RESCUE||WATER||"):
-        # Weight Clinton River / Station 3 & Station 1 corridors for water/watercraft calls
-        pool = pools["st3_st1"] if rng.random() < 0.78 else pools["all"]
-        return rng.choice(pool)
+    """Select an address matched to the incident category/subtype."""
+    if subtype.startswith("RESCUE||WATER||") and pools["water"]:
+        return rng.choice(pools["water"] if rng.random() < 0.78 else pools["all"])
 
-    if subtype == "RESCUE||STRUCTURE||ELEVATOR_ESCALATOR_RESCUE":
-        pool = pools["commercial_multi"] if pools["commercial_multi"] else pools["all"]
-        return rng.choice(pool)
+    if subtype == "RESCUE||STRUCTURE||ELEVATOR_ESCALATOR_RESCUE" and pools["commercial_multi"]:
+        return rng.choice(pools["commercial_multi"])
 
-    if subtype == "HAZSIT||HAZARDOUS_MATERIALS||HAZMAT_RELEASE_FACILITY":
-        pool = pools["industrial_comm"] if pools["industrial_comm"] else pools["all"]
-        return rng.choice(pool)
+    if subtype == "HAZSIT||HAZARDOUS_MATERIALS||HAZMAT_RELEASE_FACILITY" and pools["industrial_comm"]:
+        return rng.choice(pools["industrial_comm"])
 
-    if subtype == "FIRE||STRUCTURE_FIRE||CHIMNEY_FIRE":
-        pool = pools["sfh"] if pools["sfh"] else pools["all"]
-        return rng.choice(pool)
+    if subtype == "FIRE||STRUCTURE_FIRE||CHIMNEY_FIRE" and pools["sfh"]:
+        return rng.choice(pools["sfh"])
 
     if category == "ALARMS" and subtype in (
         "ALARMS||ALARMS_NONMED||FIRE_ALARM",
@@ -414,7 +521,6 @@ def pick_address(
             return rng.choice(pools["commercial_multi"])
 
     if category == "MEDICAL":
-        # Healthcare/senior living generates disproportionate EMS volume per address
         r = rng.random()
         if r < 0.08 and pools["healthcare"]:
             return rng.choice(pools["healthcare"])
@@ -427,6 +533,7 @@ def pick_address(
 
 def build_unit_response(
     rng: random.Random,
+    roster: DepartmentRoster,
     unit_code: str,
     dist_miles: float,
     call_create: datetime,
@@ -440,7 +547,7 @@ def build_unit_response(
     dispatch_delay_offset: int = 0,
 ) -> tuple[dict, datetime, datetime | None]:
     """Return (DispatchUnitResponsePayload, unit_clear_dt, on_scene_dt_or_None)."""
-    u = UNITS[unit_code]
+    u = roster.units[unit_code]
     disp_dt = call_create + timedelta(seconds=rng.randint(10, 28) + dispatch_delay_offset)
     turnout = rng.randint(70, 125) if is_overnight else rng.randint(42, 85)
     enroute_dt = disp_dt + timedelta(seconds=turnout)
@@ -500,9 +607,11 @@ def build_alarm_and_suppression_modules(
     is_confined_cooking: bool,
 ) -> dict:
     """Build required smoke_alarm, fire_alarm, other_alarm, fire_suppression (+ cooking) modules."""
-    is_commercial_or_multi = addr["category"] in ("commercial", "assembly", "healthcare", "industrial") or addr["tax_type"] == "A"
+    is_commercial_or_multi = (
+        addr["category"] in ("commercial", "assembly", "healthcare", "industrial")
+        or addr["tax_type"] == "A"
+    )
 
-    # Smoke alarm (~78% present in residential; ~15% of present fail due to dead/missing battery — great CRR signal!)
     sa_roll = rng.random()
     if sa_roll < 0.78:
         working_roll = rng.random()
@@ -512,12 +621,21 @@ def build_alarm_and_suppression_modules(
                     "type": "PRESENT",
                     "working": True,
                     "alarm_types": [
-                        rng.choice(["HARDWIRED", "INTERCONNECTED", "LONG_LIFE_BATTERY_POWERED", "REPLACEABLE_BATTERY_POWERED"])
+                        rng.choice(
+                            [
+                                "HARDWIRED",
+                                "INTERCONNECTED",
+                                "LONG_LIFE_BATTERY_POWERED",
+                                "REPLACEABLE_BATTERY_POWERED",
+                            ]
+                        )
                     ],
                     "operation": {
                         "alerted_failed_other": {
                             "type": "OPERATED_ALERTED_OCCUPANT",
-                            "occupant_action": rng.choice(["EVACUATED", "EVACUATED", "EVACUATED", "ATTEMPTED_TO_EXTINGUISH"]),
+                            "occupant_action": rng.choice(
+                                ["EVACUATED", "EVACUATED", "EVACUATED", "ATTEMPTED_TO_EXTINGUISH"]
+                            ),
                         }
                     },
                 }
@@ -531,7 +649,9 @@ def build_alarm_and_suppression_modules(
                     "operation": {
                         "alerted_failed_other": {
                             "type": "FAILED_TO_OPERATE",
-                            "failure_reason": rng.choice(["NO_BATTERY", "EXPIRED", "DEVICE_MALFUNCTION"]),
+                            "failure_reason": rng.choice(
+                                ["NO_BATTERY", "EXPIRED", "DEVICE_MALFUNCTION"]
+                            ),
                         }
                     },
                 }
@@ -552,19 +672,19 @@ def build_alarm_and_suppression_modules(
     else:
         smoke_alarm = {"presence": {"type": "NOT_PRESENT"}}
 
-    # Whole-building fire alarm
     if is_commercial_or_multi and rng.random() < 0.75:
         fire_alarm = {
             "presence": {
                 "type": "PRESENT",
                 "alarm_types": [rng.choice(["AUTOMATIC", "MANUAL_AND_AUTOMATIC"])],
-                "operation_type": rng.choice(["OPERATED_ALERTED_OCCUPANT", "OPERATED_ALERTED_OCCUPANT", "INSUFFICIENT_SOURCE"]),
+                "operation_type": rng.choice(
+                    ["OPERATED_ALERTED_OCCUPANT", "OPERATED_ALERTED_OCCUPANT", "INSUFFICIENT_SOURCE"]
+                ),
             }
         }
     else:
         fire_alarm = {"presence": {"type": "NOT_PRESENT"}}
 
-    # Other alarm (e.g., CO detector)
     if rng.random() < 0.35:
         other_alarm = {
             "presence": {
@@ -575,7 +695,6 @@ def build_alarm_and_suppression_modules(
     else:
         other_alarm = {"presence": {"type": "NOT_PRESENT"}}
 
-    # Fire suppression (sprinklers)
     if is_commercial_or_multi and rng.random() < 0.65:
         if rng.random() < 0.70:
             op_eff = {"type": "OPERATED_EFFECTIVE", "sprinklers_activated": rng.randint(1, 3)}
@@ -617,18 +736,19 @@ def build_alarm_and_suppression_modules(
 
 def generate_single_incident(
     rng: random.Random,
+    roster: DepartmentRoster,
     seq_num: int,
     call_arrival: datetime,
     category: str,
     pools: dict[str, list[dict]],
 ) -> dict:
-    inc_num = f"CTFD-2026-{seq_num:05d}"
+    year_str = call_arrival.strftime("%Y")
+    inc_num = f"{roster.incident_prefix}-{year_str}-{seq_num:05d}"
     is_overnight = call_arrival.hour < 6 or call_arrival.hour >= 22
 
     call_answered = call_arrival + timedelta(seconds=rng.randint(2, 9))
     call_create = call_answered + timedelta(seconds=rng.randint(14, 48))
 
-    # Pick subtype first so address selection can match it
     determinant_code: str | None = None
     cad_code = "INC"
     emergent = True
@@ -641,6 +761,9 @@ def generate_single_incident(
     displacement_count: int | None = None
     people_present = True
     tactic_timestamps: dict | None = None
+
+    def dist_for(unit_code: str, dist_map: dict[str, float]) -> float:
+        return dist_map.get(roster.units[unit_code]["station"], 2.0)
 
     if category == "MEDICAL":
         ems_row = weighted_choice(rng, EMS_SUBTYPES, [x[1] for x in EMS_SUBTYPES])
@@ -655,11 +778,9 @@ def generate_single_incident(
 
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
-        rescue_unit = PRIMARY_RESCUE[first_st]
-        engine_unit = PRIMARY_ENGINE[first_st]
+        rescue_unit = roster.rescue_for(st_order)
+        engine_unit = roster.engine_for(st_order, exclude={rescue_unit})
 
-        # Decide transport & patient care outcome
         if inc_type == "MEDICAL||ILLNESS||CARDIAC_ARREST" and rng.random() < 0.22:
             care_eval = "PATIENT_DEAD_ON_ARRIVAL"
             pat_status = "UNCHANGED"
@@ -669,7 +790,9 @@ def generate_single_incident(
             care_eval = "PATIENT_EVALUATED_CARE_PROVIDED"
             pat_status = rng.choices(["IMPROVED", "UNCHANGED", "WORSE"], weights=[0.55, 0.38, 0.07], k=1)[0]
             trans_disp = "TRANSPORT_BY_EMS_UNIT"
-            hospital = weighted_choice(rng, [h[0] for h in HOSPITALS], [h[1] for h in HOSPITALS])
+            hospital = weighted_choice(
+                rng, [h[0] for h in roster.hospitals], [h[1] for h in roster.hospitals]
+            )
         elif rng.random() < 0.65:
             care_eval = "PATIENT_EVALUATED_REFUSED_CARE"
             pat_status = "UNCHANGED"
@@ -687,8 +810,9 @@ def generate_single_incident(
         unit_responses = []
         r_resp, r_clear, _ = build_unit_response(
             rng,
+            roster,
             rescue_unit,
-            dist_map[first_st],
+            dist_for(rescue_unit, dist_map),
             call_create,
             emergent=emergent,
             on_scene_secs=on_scene_secs,
@@ -699,11 +823,12 @@ def generate_single_incident(
         unit_responses.append(r_resp)
         clear_times = [r_clear]
 
-        if needs_engine or rng.random() < 0.30:
+        if engine_unit != rescue_unit and (needs_engine or rng.random() < 0.30):
             e_resp, e_clear, _ = build_unit_response(
                 rng,
+                roster,
                 engine_unit,
-                dist_map[first_st],
+                dist_for(engine_unit, dist_map),
                 call_create,
                 emergent=emergent,
                 on_scene_secs=min(on_scene_secs, rng.randint(480, 1080)),
@@ -714,18 +839,21 @@ def generate_single_incident(
             clear_times.append(e_clear)
 
         if inc_type == "MEDICAL||ILLNESS||CARDIAC_ARREST":
-            bc_resp, bc_clear, _ = build_unit_response(
-                rng,
-                "BC1",
-                dist_map["ST4"],
-                call_create,
-                emergent=True,
-                on_scene_secs=rng.randint(900, 1600),
-                is_overnight=is_overnight,
-                dispatch_delay_offset=rng.randint(5, 15),
-            )
-            unit_responses.append(bc_resp)
-            clear_times.append(bc_clear)
+            cmd = roster.nearest_of(roster.command_units, dist_map)
+            if cmd:
+                bc_resp, bc_clear, _ = build_unit_response(
+                    rng,
+                    roster,
+                    cmd,
+                    dist_for(cmd, dist_map),
+                    call_create,
+                    emergent=True,
+                    on_scene_secs=rng.randint(900, 1600),
+                    is_overnight=is_overnight,
+                    dispatch_delay_offset=rng.randint(5, 15),
+                )
+                unit_responses.append(bc_resp)
+                clear_times.append(bc_clear)
 
         actions = ["EMERGENCY_MEDICAL_CARE||PATIENT_ASSESSMENT"]
         if care_eval == "PATIENT_EVALUATED_CARE_PROVIDED":
@@ -742,7 +870,7 @@ def generate_single_incident(
                 "patient_care_evaluation": care_eval,
                 "patient_status": pat_status,
                 "transport_disposition": trans_disp,
-                "patient_care_report_id": f"EPCR-2026-{seq_num:05d}",
+                "patient_care_report_id": f"EPCR-{year_str}-{seq_num:05d}",
             }
         ]
         outcome_narrative = (
@@ -758,9 +886,6 @@ def generate_single_incident(
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
-        second_st = st_order[1][0]
-        third_st = st_order[2][0]
 
         unit_responses = []
         clear_times = []
@@ -769,20 +894,25 @@ def generate_single_incident(
         if fire_kind == "structure":
             is_confined = inc_type == "FIRE||STRUCTURE_FIRE||CONFINED_COOKING_APPLIANCE_FIRE"
             is_major = inc_type == "FIRE||STRUCTURE_FIRE||STRUCTURAL_INVOLVEMENT_FIRE"
-            # Full box alarm for structure fires
-            assigned_units = [PRIMARY_ENGINE[first_st], PRIMARY_RESCUE[first_st], "BC1"]
-            if "Q4" not in assigned_units:
-                assigned_units.append("Q4")
-            else:
-                assigned_units.append(PRIMARY_ENGINE[second_st])
+
+            assigned: list[str] = []
+            used: set[str] = set()
+
+            def add_unit(u: str | None) -> None:
+                if u and u not in used:
+                    assigned.append(u)
+                    used.add(u)
+
+            add_unit(roster.engine_for(st_order))
+            add_unit(roster.rescue_for(st_order, exclude=used))
+            add_unit(roster.nearest_of(roster.command_units, dist_map, exclude=used))
+            add_unit(roster.nearest_of(roster.ladder_units, dist_map, exclude=used))
             if not is_confined:
-                cand = PRIMARY_ENGINE[second_st]
-                if cand in assigned_units:
-                    cand = PRIMARY_ENGINE[third_st]
-                assigned_units.append(cand)
-                # Occasionally bring reserve engine E11 on major working structure fires
-                if is_major and rng.random() < 0.20:
-                    assigned_units.append("E11")
+                add_unit(roster.engine_for(st_order, exclude=used))
+                if len(assigned) < 5:
+                    add_unit(roster.engine_for(st_order, exclude=used))
+                if is_major and roster.reserve_engines and rng.random() < 0.20:
+                    add_unit(roster.nearest_of(roster.reserve_engines, dist_map, exclude=used))
 
             base_scene_secs = (
                 rng.randint(3600, 7200)
@@ -790,13 +920,13 @@ def generate_single_incident(
                 else (rng.randint(1200, 2400) if is_confined else rng.randint(2100, 4200))
             )
 
-            for idx, ucode in enumerate(assigned_units):
-                ust = UNITS[ucode]["station"]
+            for idx, ucode in enumerate(assigned):
                 dur = max(900, int(base_scene_secs * rng.uniform(0.75, 1.05)))
                 u_resp, u_clear, u_scene = build_unit_response(
                     rng,
+                    roster,
                     ucode,
-                    dist_map[ust],
+                    dist_for(ucode, dist_map),
                     call_create,
                     emergent=True,
                     on_scene_secs=dur,
@@ -814,7 +944,9 @@ def generate_single_incident(
             water_dt = cmd_dt + timedelta(seconds=rng.randint(60, 210))
             srch_b = water_dt + timedelta(seconds=rng.randint(30, 120))
             srch_c = srch_b + timedelta(seconds=rng.randint(180, 480))
-            kd_dt = water_dt + timedelta(seconds=rng.randint(240, 900) if not is_confined else rng.randint(90, 240))
+            kd_dt = water_dt + timedelta(
+                seconds=rng.randint(240, 900) if not is_confined else rng.randint(90, 240)
+            )
             uc_dt = kd_dt + timedelta(seconds=rng.randint(180, 600))
             tactic_timestamps = {
                 "completed_sizeup": fmt_dt(sizeup_dt),
@@ -882,19 +1014,22 @@ def generate_single_incident(
                 "VENTILATION||POSITIVE_PRESSURE||POST_SUPPRESSION",
                 "SALVAGE_AND_OVERHAUL",
             ]
-            outcome_narrative = f"Structure fire ({cause.lower().replace('_', ' ')}) in {room.lower().replace('_', ' ')}; extinguished by {', '.join(assigned_units[:2])}."
+            outcome_narrative = f"Structure fire ({cause.lower().replace('_', ' ')}) in {room.lower().replace('_', ' ')}; extinguished by {', '.join(assigned[:2])}."
         else:
-            # Outside / vehicle fire
             people_present = False
-            assigned_units = [PRIMARY_ENGINE[first_st]]
+            first_eng = roster.engine_for(st_order)
+            assigned = [first_eng]
             if inc_type == "FIRE||TRANSPORTATION_FIRE||VEHICLE_FIRE_PASSENGER" and rng.random() < 0.35:
-                assigned_units.append(PRIMARY_RESCUE[first_st])
-            for idx, ucode in enumerate(assigned_units):
-                ust = UNITS[ucode]["station"]
+                r = roster.rescue_for(st_order, exclude={first_eng})
+                if r not in assigned:
+                    assigned.append(r)
+
+            for idx, ucode in enumerate(assigned):
                 u_resp, u_clear, _ = build_unit_response(
                     rng,
+                    roster,
                     ucode,
-                    dist_map[ust],
+                    dist_for(ucode, dist_map),
                     call_create,
                     emergent=True,
                     on_scene_secs=rng.randint(900, 2400),
@@ -925,7 +1060,7 @@ def generate_single_incident(
                 "suppression_appliances": [rng.choice(["BOOSTER_FIRE_HOSE", "SMALL_DIAMETER_FIRE_HOSE"])],
             }
             actions = ["SUPPRESSION||OUTSIDE_FIRE_SUPPRESSION||FIRE_CONTROL_EXTINGUISHMENT"]
-            outcome_narrative = f"Outside/vehicle fire extinguished using tank water by {assigned_units[0]}."
+            outcome_narrative = f"Outside/vehicle fire extinguished using tank water by {assigned[0]}."
 
     elif category == "HAZSIT":
         inc_type, _w, cad_code, has_chem = weighted_choice(
@@ -934,29 +1069,43 @@ def generate_single_incident(
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
 
         is_major_hazmat = inc_type in (
             "HAZSIT||HAZARDOUS_MATERIALS||HAZMAT_RELEASE_FACILITY",
             "HAZSIT||HAZARDOUS_MATERIALS||HAZMAT_RELEASE_TRANSPORT",
         )
-        assigned_units = [PRIMARY_ENGINE[first_st]]
+        assigned = []
+        used = set()
+        for u in [roster.engine_for(st_order)]:
+            assigned.append(u)
+            used.add(u)
         if is_major_hazmat:
-            assigned_units.extend(["HM1", "BC1", PRIMARY_RESCUE[first_st]])
+            for cand in (
+                roster.nearest_of(roster.hazmat_units, dist_map, exclude=used),
+                roster.nearest_of(roster.command_units, dist_map, exclude=used),
+                roster.rescue_for(st_order, exclude=used),
+            ):
+                if cand and cand not in used:
+                    assigned.append(cand)
+                    used.add(cand)
         elif inc_type == "HAZSIT||HAZARDOUS_MATERIALS||GAS_LEAK_ODOR" and rng.random() < 0.45:
-            if "Q4" not in assigned_units:
-                assigned_units.append("Q4")
-            assigned_units.append("BC1")
+            for cand in (
+                roster.nearest_of(roster.ladder_units, dist_map, exclude=used),
+                roster.nearest_of(roster.command_units, dist_map, exclude=used),
+            ):
+                if cand and cand not in used:
+                    assigned.append(cand)
+                    used.add(cand)
 
         unit_responses = []
         clear_times = []
         base_dur = rng.randint(2400, 5400) if is_major_hazmat else rng.randint(900, 2400)
-        for idx, ucode in enumerate(assigned_units):
-            ust = UNITS[ucode]["station"]
+        for idx, ucode in enumerate(assigned):
             u_resp, u_clear, _ = build_unit_response(
                 rng,
+                roster,
                 ucode,
-                dist_map[ust],
+                dist_for(ucode, dist_map),
                 call_create,
                 emergent=True,
                 on_scene_secs=int(base_dur * rng.uniform(0.8, 1.05)),
@@ -1036,7 +1185,7 @@ def generate_single_incident(
         ]
         if is_major_hazmat:
             actions.append("HAZARDOUS_SITUATION_MITIGATION||SPILL_CONTROL")
-        outcome_narrative = f"Hazardous situation mitigated by {', '.join(assigned_units)}; scene turned over safely."
+        outcome_narrative = f"Hazardous situation mitigated by {', '.join(assigned)}; scene turned over safely."
 
     elif category == "RESCUE":
         inc_type, _w, cad_code = weighted_choice(
@@ -1045,34 +1194,50 @@ def generate_single_incident(
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
 
         is_water = inc_type.startswith("RESCUE||WATER||")
         is_mva = inc_type == "RESCUE||TRANSPORTATION||MOTOR_VEHICLE_EXTRICATION_ENTRAPPED"
         if is_mva and rng.random() < 0.30:
             auto_crash = True
 
+        assigned = []
+        used = set()
+
+        def add_r_unit(u: str | None) -> None:
+            if u and u not in used:
+                assigned.append(u)
+                used.add(u)
+
         if is_water:
-            assigned_units = ["E3", "BOAT3", "R3", "BC1"]
+            water_u = roster.nearest_of(roster.water_units, dist_map)
+            if water_u:
+                wst = roster.units[water_u]["station"]
+                add_r_unit(roster.primary_engine.get(wst) or roster.engine_for(st_order))
+                add_r_unit(water_u)
+                add_r_unit(roster.primary_rescue.get(wst) or roster.rescue_for(st_order, exclude=used))
+            else:
+                add_r_unit(roster.engine_for(st_order))
+                add_r_unit(roster.rescue_for(st_order, exclude=used))
+            add_r_unit(roster.nearest_of(roster.command_units, dist_map, exclude=used))
         elif is_mva:
-            assigned_units = [PRIMARY_ENGINE[first_st], PRIMARY_RESCUE[first_st], "BC1"]
-            if "Q4" not in assigned_units:
-                assigned_units.append("Q4")
+            add_r_unit(roster.engine_for(st_order))
+            add_r_unit(roster.rescue_for(st_order, exclude=used))
+            add_r_unit(roster.nearest_of(roster.command_units, dist_map, exclude=used))
+            add_r_unit(roster.nearest_of(roster.ladder_units, dist_map, exclude=used))
         else:
-            assigned_units = [PRIMARY_ENGINE[first_st]]
-            if "Q4" not in assigned_units:
-                assigned_units.append("Q4")
+            add_r_unit(roster.engine_for(st_order))
+            add_r_unit(roster.nearest_of(roster.ladder_units, dist_map, exclude=used))
 
         unit_responses = []
         clear_times = []
         on_scene_times = []
         base_dur = rng.randint(1500, 3600) if (is_mva or is_water) else rng.randint(900, 1800)
-        for idx, ucode in enumerate(assigned_units):
-            ust = UNITS[ucode]["station"]
+        for idx, ucode in enumerate(assigned):
             u_resp, u_clear, u_scene = build_unit_response(
                 rng,
+                roster,
                 ucode,
-                dist_map[ust],
+                dist_for(ucode, dist_map),
                 call_create,
                 emergent=True,
                 on_scene_secs=int(base_dur * rng.uniform(0.8, 1.05)),
@@ -1100,7 +1265,7 @@ def generate_single_incident(
         else:
             actions = ["FORCIBLE_ENTRY", "PROVIDE_SERVICES||ASSIST_UNINJURED_PERSON"]
 
-        outcome_narrative = f"Rescue operation completed by {', '.join(assigned_units)}."
+        outcome_narrative = f"Rescue operation completed by {', '.join(assigned)}."
 
     elif category == "ALARMS":
         inc_type, _w, cad_code = weighted_choice(
@@ -1109,7 +1274,6 @@ def generate_single_incident(
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
         auto_alarm = inc_type in (
             "ALARMS||ALARMS_NONMED||FIRE_ALARM",
             "ALARMS||ALARMS_NONMED||CO_ALARM",
@@ -1118,20 +1282,23 @@ def generate_single_incident(
         )
 
         if inc_type == "ALARMS||MEDICAL||MEDICAL_ALARM":
-            assigned_units = [PRIMARY_RESCUE[first_st]]
+            assigned = [roster.rescue_for(st_order)]
         else:
-            assigned_units = [PRIMARY_ENGINE[first_st]]
-            if addr["category"] in ("commercial", "assembly", "healthcare") and "Q4" not in assigned_units:
-                assigned_units.append("Q4")
+            first_eng = roster.engine_for(st_order)
+            assigned = [first_eng]
+            if addr["category"] in ("commercial", "assembly", "healthcare"):
+                lad = roster.nearest_of(roster.ladder_units, dist_map, exclude={first_eng})
+                if lad:
+                    assigned.append(lad)
 
         unit_responses = []
         clear_times = []
-        for idx, ucode in enumerate(assigned_units):
-            ust = UNITS[ucode]["station"]
+        for idx, ucode in enumerate(assigned):
             u_resp, u_clear, _ = build_unit_response(
                 rng,
+                roster,
                 ucode,
-                dist_map[ust],
+                dist_for(ucode, dist_map),
                 call_create,
                 emergent=True,
                 on_scene_secs=rng.randint(480, 1200),
@@ -1142,7 +1309,7 @@ def generate_single_incident(
             clear_times.append(u_clear)
 
         actions = ["INVESTIGATION", "PROVIDE_SERVICES||RESTORE_RESET_ALARM_SYSTEM"]
-        outcome_narrative = f"Alarm investigated by {assigned_units[0]}; no active emergency found, system reset."
+        outcome_narrative = f"Alarm investigated by {assigned[0]}; no active emergency found, system reset."
 
     elif category == "PUBSERV":
         inc_type, _w, cad_code = weighted_choice(
@@ -1151,26 +1318,24 @@ def generate_single_incident(
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
         emergent = False
 
-        if inc_type == "PUBSERV||CITIZEN_ASSIST||LIFT_ASSIST":
-            assigned_units = [PRIMARY_ENGINE[first_st]]
-            if rng.random() < 0.35:
-                assigned_units.append(PRIMARY_RESCUE[first_st])
-            actions = ["PROVIDE_SERVICES||ASSIST_UNINJURED_PERSON"]
-        else:
-            assigned_units = [PRIMARY_ENGINE[first_st]]
-            actions = ["PROVIDE_SERVICES||ASSIST_UNINJURED_PERSON"]
+        first_eng = roster.engine_for(st_order)
+        assigned = [first_eng]
+        if inc_type == "PUBSERV||CITIZEN_ASSIST||LIFT_ASSIST" and rng.random() < 0.35:
+            r = roster.rescue_for(st_order, exclude={first_eng})
+            if r not in assigned:
+                assigned.append(r)
+        actions = ["PROVIDE_SERVICES||ASSIST_UNINJURED_PERSON"]
 
         unit_responses = []
         clear_times = []
-        for idx, ucode in enumerate(assigned_units):
-            ust = UNITS[ucode]["station"]
+        for idx, ucode in enumerate(assigned):
             u_resp, u_clear, _ = build_unit_response(
                 rng,
+                roster,
                 ucode,
-                dist_map[ust],
+                dist_for(ucode, dist_map),
                 call_create,
                 emergent=False,
                 on_scene_secs=rng.randint(480, 1320),
@@ -1180,20 +1345,18 @@ def generate_single_incident(
             unit_responses.append(u_resp)
             clear_times.append(u_clear)
 
-        outcome_narrative = f"Public service call ({inc_type.split('||')[-1].lower().replace('_', ' ')}) completed by {assigned_units[0]}."
+        outcome_narrative = f"Public service call ({inc_type.split('||')[-1].lower().replace('_', ' ')}) completed by {assigned[0]}."
 
     else:
-        # NOEMERG_LAW (5%)
         inc_type, _w, cad_code = weighted_choice(
             rng, NOEMERG_LAW_SUBTYPES, [x[1] for x in NOEMERG_LAW_SUBTYPES]
         )
         addr = pick_address(rng, pools, category=category, subtype=inc_type)
         st_order = addr["station_order"]
         dist_map = dict(st_order)
-        first_st = st_order[0][0]
         emergent = inc_type == "LAWENFORCE"
 
-        assigned_units = [PRIMARY_ENGINE[first_st]]
+        assigned = [roster.engine_for(st_order)]
         is_cancelled = inc_type == "NOEMERG||CANCELLED"
         if is_cancelled:
             noaction_type = "CANCELLED"
@@ -1206,12 +1369,12 @@ def generate_single_incident(
 
         unit_responses = []
         clear_times = []
-        for ucode in assigned_units:
-            ust = UNITS[ucode]["station"]
+        for ucode in assigned:
             u_resp, u_clear, _ = build_unit_response(
                 rng,
+                roster,
                 ucode,
-                dist_map[ust],
+                dist_for(ucode, dist_map),
                 call_create,
                 emergent=emergent,
                 on_scene_secs=rng.randint(300, 900),
@@ -1222,9 +1385,9 @@ def generate_single_incident(
             clear_times.append(u_clear)
 
         outcome_narrative = (
-            f"{assigned_units[0]} cancelled enroute prior to arrival."
+            f"{assigned[0]} cancelled enroute prior to arrival."
             if is_cancelled
-            else f"{assigned_units[0]} cleared non-emergency / law enforcement support call."
+            else f"{assigned[0]} cleared non-emergency / law enforcement support call."
         )
 
     incident_clear = max(clear_times) + timedelta(seconds=rng.randint(10, 90))
@@ -1234,7 +1397,7 @@ def generate_single_incident(
     }
 
     base_payload: dict = {
-        "department_neris_id": DEPARTMENT_NERIS_ID,
+        "department_neris_id": roster.department_neris_id,
         "incident_number": inc_num,
         "location": addr["location"],
         "point": geo_point,
@@ -1249,7 +1412,6 @@ def generate_single_incident(
         base_payload["displacement_count"] = displacement_count
 
     dispatch_payload: dict = {
-        "center_id": DISPATCH_CENTER_ID,
         "incident_number": inc_num,
         "incident_code": cad_code,
         "automatic_alarm": auto_alarm,
@@ -1262,6 +1424,8 @@ def generate_single_incident(
         "point": geo_point,
         "unit_responses": unit_responses,
     }
+    if roster.dispatch_center_id:
+        dispatch_payload["center_id"] = roster.dispatch_center_id
     if determinant_code:
         dispatch_payload["determinant_code"] = determinant_code
     if tactic_timestamps:
@@ -1293,19 +1457,24 @@ def generate_single_incident(
 
 
 def generate_dataset(
+    roster: DepartmentRoster,
     count: int,
     start_d: date,
     end_d: date,
     seed: int,
     output_path: Path,
+    config_path: Path,
 ) -> list[dict]:
     if not JOINED_ADDR_FILE.exists():
         print("Joined address cache missing; running spatial join first...")
-        addresses = build_joined_addresses(JOINED_ADDR_FILE)
+        addresses = build_joined_addresses(JOINED_ADDR_FILE, config_path=config_path)
     else:
         with open(JOINED_ADDR_FILE, "r", encoding="utf-8") as f:
             addresses = json.load(f)
 
+    water_sts = roster.water_rescue_stations or {
+        roster.units[u]["station"] for u in roster.water_units
+    }
     pools = {
         "all": addresses,
         "sfh": [a for a in addresses if a["use_type"] == "RESIDENTIAL||DETACHED_SINGLE_FAMILY_DWELLING"],
@@ -1317,14 +1486,13 @@ def generate_dataset(
             for a in addresses
             if a["category"] in ("commercial", "assembly", "healthcare") or a["tax_type"] == "A"
         ],
-        "st3_st1": [a for a in addresses if a["station"] in ("ST3", "ST1")],
+        "water": [a for a in addresses if a["station"] in water_sts] if water_sts else addresses,
     }
 
     rng = random.Random(seed)
     daily_counts = build_daily_counts(rng, start_d, end_d, count)
     categories = build_category_sequence(rng, count)
 
-    # Generate chronologically ordered call_arrival timestamps across all days
     timestamps: list[datetime] = []
     hours = list(range(24))
     for d, n in daily_counts:
@@ -1333,7 +1501,7 @@ def generate_dataset(
             hr = weighted_choice(rng, hours, HOUR_WEIGHTS)
             minute = rng.randint(0, 59)
             second = rng.randint(0, 59)
-            dt = datetime(d.year, d.month, d.day, hr, minute, second, tzinfo=TZ)
+            dt = datetime(d.year, d.month, d.day, hr, minute, second, tzinfo=roster.tz)
             day_ts.append(dt)
         day_ts.sort()
         timestamps.extend(day_ts)
@@ -1342,11 +1510,10 @@ def generate_dataset(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         for seq_num, (ts, cat) in enumerate(zip(timestamps, categories), start=1):
-            inc = generate_single_incident(rng, seq_num, ts, cat, pools)
+            inc = generate_single_incident(rng, roster, seq_num, ts, cat, pools)
             incidents.append(inc)
             f.write(json.dumps(inc) + "\n")
 
-    # Summary stats
     day_vols = [n for _, n in daily_counts]
     cat_counts = Counter(inc["incident_types"][0]["type"].split("||")[0] for inc in incidents)
     unit_counts = Counter(
@@ -1363,10 +1530,9 @@ def generate_dataset(
     return incidents
 
 
-def validate_local_invariants(incidents: list[dict]) -> int:
+def validate_local_invariants(incidents: list[dict], valid_unit_ids: set[str] | None = None) -> int:
     """Fast local sanity check across all generated incidents before calling the live API."""
     t0 = time.time()
-    valid_unit_ids = {u["neris_id"] for u in UNITS.values()}
     seen_nums: set[str] = set()
     failures = 0
 
@@ -1388,7 +1554,7 @@ def validate_local_invariants(incidents: list[dict]) -> int:
             errs.append("dispatch timestamps out of order")
 
         for ur in disp["unit_responses"]:
-            if ur.get("unit_neris_id") not in valid_unit_ids:
+            if valid_unit_ids and ur.get("unit_neris_id") not in valid_unit_ids:
                 errs.append(f"unknown unit_neris_id {ur.get('unit_neris_id')}")
             ud = datetime.fromisoformat(ur["dispatch"])
             ue = datetime.fromisoformat(ur["enroute_to_scene"])
@@ -1429,7 +1595,6 @@ def pick_stratified_sample(incidents: list[dict], sample_size: int) -> list[dict
         by_type[inc["incident_types"][0]["type"]].append(inc)
 
     selected: list[dict] = []
-    # Guarantee at least 1 of every unique subtype
     for t in sorted(by_type):
         selected.append(by_type[t][0])
 
@@ -1457,7 +1622,6 @@ def run_api_batch(
     token_lock = threading.Lock()
     checkpoint_lock = threading.Lock()
 
-    # Warm up OAuth token before spawning worker threads
     _ = client.token
 
     already_done: set[str] = set()
@@ -1550,18 +1714,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate, validate (default), and optionally submit synthetic NERIS incidents."
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_DEPT_CONFIG,
+        help=f"Path to department config JSON (default: {DEFAULT_DEPT_CONFIG}).",
+    )
     parser.add_argument("--count", type=int, default=15000, help="Number of incidents (default: 15000).")
     parser.add_argument("--start-date", default="2026-01-01", help="Start date YYYY-MM-DD (default: 2026-01-01).")
     parser.add_argument("--end-date", default="2026-12-03", help="End date YYYY-MM-DD (default: 2026-12-03).")
     parser.add_argument("--seed", type=int, default=2026, help="Random seed (default: 2026).")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help=f"JSONL output path (default: {DEFAULT_OUTPUT}).")
     parser.add_argument("--reuse", action="store_true", help="Load existing JSONL instead of regenerating.")
-    parser.add_argument("--skip-local-validate", action="store_true", help="Skip local Pydantic validation.")
+    parser.add_argument("--skip-local-validate", action="store_true", help="Skip local invariant checks.")
     parser.add_argument(
         "--validate-sample",
         type=int,
         default=100,
-        help="Stratified sample count to validate via live API in validate-only mode (default: 100; covers every subtype).",
+        help="Stratified sample count to validate via live API in validate-only mode (default: 100).",
     )
     parser.add_argument(
         "--validate-all",
@@ -1572,6 +1742,11 @@ def main() -> None:
         "--submit",
         action="store_true",
         help="Submit incidents to POST /incident/{id} (validate-only if omitted).",
+    )
+    parser.add_argument(
+        "--allow-non-test",
+        action="store_true",
+        help="Bypass the safety guard blocking submissions to non-test NERIS endpoints.",
     )
     parser.add_argument(
         "--limit",
@@ -1588,25 +1763,39 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    client = NerisClient.from_env()
+    if args.submit:
+        client.assert_test_environment(allow_non_test=args.allow_non_test)
+
+    valid_unit_ids: set[str] | None = None
     if args.reuse:
         incidents = load_jsonl(args.output)
         print(f"Loaded {len(incidents):,} incidents from {args.output}")
     else:
+        dept_cfg = load_department_config(args.config, required=False)
+        print(f"Fetching live station/unit roster from NERIS entity {client.entity_id}...")
+        entity = client.get_entity()
+        roster = DepartmentRoster(entity, dept_cfg)
+        valid_unit_ids = {u["neris_id"] for u in roster.units.values()}
+        print(
+            f"  Discovered {len(roster.units)} in-service unit(s) | "
+            f"center_id={roster.dispatch_center_id} | tz={roster.tz}"
+        )
         incidents = generate_dataset(
+            roster=roster,
             count=args.count,
             start_d=date.fromisoformat(args.start_date),
             end_d=date.fromisoformat(args.end_date),
             seed=args.seed,
             output_path=args.output,
+            config_path=args.config,
         )
 
     if not args.skip_local_validate:
-        local_failures = validate_local_invariants(incidents)
+        local_failures = validate_local_invariants(incidents, valid_unit_ids=valid_unit_ids)
         if local_failures > 0:
             print("Aborting before API calls due to local invariant failures.", file=sys.stderr)
             sys.exit(1)
-
-    client = NerisClient.from_env()
 
     if args.submit:
         batch = incidents[: args.limit] if args.limit > 0 else incidents
